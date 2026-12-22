@@ -1,9 +1,25 @@
 //! k5t — 5-Trillion-Parameter Mixture-of-Experts Inference Prototype in Pure Rust
-//! with 1-bit packed quantization (+1/-1 bit-packed weights + per-group f32 scale).
+//! with 4-bit OCP MXFP4 packed quantization (E2M1 nibbles + E8M0 scale per 32 weights).
 
 use std::time::Instant;
 
-pub const K5T_BIT1_GROUP: usize = 64;
+pub const K5T_MXFP4_GROUP: usize = 32;
+
+const E2M1_LUT: [f32; 16] = [
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+#[inline]
+fn e8m0_scale(sb: u8) -> f32 {
+    if sb == 255 {
+        return 0.0;
+    }
+    if sb == 0 {
+        return 2.0f32.powi(-127);
+    }
+    f32::from_bits((sb as u32) << 23)
+}
 
 #[derive(Clone, Debug)]
 pub struct K5tCfg {
@@ -116,9 +132,8 @@ pub struct K5tLedger {
     pub routed_expert_params: u128,
     pub active_params_per_tok: u128,
     pub bf16_total_tb: f64,
-    pub bit1_pure_gb: f64,
-    pub bit1_grouped_gb: f64,
-    pub one_expert_1bit_mb: f64,
+    pub mxfp4_total_tb: f64,
+    pub one_expert_mxfp4_mb: f64,
     pub bits_per_param_at_25gb: f64,
 }
 
@@ -165,10 +180,10 @@ pub fn compute_ledger(c: &K5tCfg) -> K5tLedger {
 
     let total_f = total_params as f64;
     let bf16_total_tb = total_f * 2.0 / 1e12;
-    let bit1_pure_gb = (total_f / 8.0) / 1e9;
-    // 1 bit per weight + 4 bytes (f32 scale) per 64 weights = 0.1875 bytes/weight
-    let bit1_grouped_gb = (total_f * (1.0 / 8.0 + 4.0 / K5T_BIT1_GROUP as f64)) / 1e9;
-    let one_expert_1bit_mb = ((one_expert as f64) * (1.0 / 8.0 + 4.0 / K5T_BIT1_GROUP as f64)) / 1e6;
+    // MXFP4: 0.5 bytes/weight + 1 byte E8M0 scale per 32 weights = 0.53125 bytes/weight (4.25 bits/weight)
+    let mxfp4_bytes_per_w = 0.5 + 1.0 / (K5T_MXFP4_GROUP as f64);
+    let mxfp4_total_tb = (total_f * mxfp4_bytes_per_w) / 1e12;
+    let one_expert_mxfp4_mb = ((one_expert as f64) * mxfp4_bytes_per_w) / 1e6;
     let bits_per_param_at_25gb = (25.0e9 * 8.0) / total_f;
 
     K5tLedger {
@@ -177,16 +192,15 @@ pub fn compute_ledger(c: &K5tCfg) -> K5tLedger {
         routed_expert_params,
         active_params_per_tok,
         bf16_total_tb,
-        bit1_pure_gb,
-        bit1_grouped_gb,
-        one_expert_1bit_mb,
+        mxfp4_total_tb,
+        one_expert_mxfp4_mb,
         bits_per_param_at_25gb,
     }
 }
 
 pub fn print_ledger(c: &K5tCfg) {
     let l = compute_ledger(c);
-    println!("=== K5T 5-Trillion-Parameter 1-Bit MoE Ledger ===");
+    println!("=== K5T 5-Trillion-Parameter 4-Bit MXFP4 MoE Ledger ===");
     println!(
         "Topology  : {} layers ({} KDA + {} MLA), hidden={}, vocab={}",
         c.n_layers,
@@ -199,7 +213,7 @@ pub fn print_ledger(c: &K5tCfg) {
         "MoE       : {} routed experts (top-{}) + {} shared | latent={}, inter={}",
         c.n_experts, c.topk, c.n_shared, c.latent, c.moe_inter
     );
-    println!("-------------------------------------------------");
+    println!("-------------------------------------------------------");
     println!(
         "Total parameters     : {:>15} ({:.3} T)",
         l.total_params,
@@ -211,26 +225,25 @@ pub fn print_ledger(c: &K5tCfg) {
         l.trunk_params as f64 / 1e9
     );
     println!(
-        "  Routed experts     : {:>15} ({:.3} T, {:.2} MB/expert @ 1-bit)",
+        "  Routed experts     : {:>15} ({:.3} T, {:.2} MB/expert @ MXFP4)",
         l.routed_expert_params,
         l.routed_expert_params as f64 / 1e12,
-        l.one_expert_1bit_mb
+        l.one_expert_mxfp4_mb
     );
     println!(
         "Active params/token  : {:>15} ({:.2} B)",
         l.active_params_per_tok,
         l.active_params_per_tok as f64 / 1e9
     );
-    println!("-------------------------------------------------");
+    println!("-------------------------------------------------------");
     println!("Storage requirements (real independent weights):");
     println!("  BF16 (16-bit)      : {:.2} TB", l.bf16_total_tb);
-    println!("  1-bit (pure)       : {:.2} GB", l.bit1_pure_gb);
-    println!("  1-bit (grp-64 f32) : {:.2} GB", l.bit1_grouped_gb);
+    println!("  MXFP4 (4.25-bit)   : {:.2} TB", l.mxfp4_total_tb);
     println!(
         "  25 GB budget ratio : {:.4} bits/param (uses synthetic/shared bank)",
         l.bits_per_param_at_25gb
     );
-    println!("=================================================");
+    println!("=======================================================");
 }
 
 #[inline]
@@ -398,29 +411,27 @@ pub fn router_topk(
     }
 }
 
-/// 1-bit packed dequantization: bit 1 -> +scale, bit 0 -> -scale.
-pub fn dequant_1bit(
+/// 4-bit OCP MXFP4 dequantization: low nibble = even col, high nibble = odd col.
+pub fn dequant_mxfp4(
     out: &mut [f32],
     packed: &[u8],
-    scales: &[f32],
+    scales: &[u8],
     rows: usize,
     in_dim: usize,
     group: usize,
 ) {
-    let pcols = in_dim / 8;
+    let pcols = in_dim / 2;
     let ngrp = (in_dim + group - 1) / group;
     for r in 0..rows {
         let pr = &packed[r * pcols..(r + 1) * pcols];
         let sr = &scales[r * ngrp..(r + 1) * ngrp];
         let orow = &mut out[r * in_dim..(r + 1) * in_dim];
         for b in 0..pcols {
+            let col = b * 2;
+            let sc = e8m0_scale(sr[col / group]);
             let byte = pr[b];
-            for bit in 0..8 {
-                let col = b * 8 + bit;
-                let sc = sr[col / group];
-                let sign = if (byte >> bit) & 1 == 1 { 1.0f32 } else { -1.0f32 };
-                orow[col] = sign * sc;
-            }
+            orow[col] = E2M1_LUT[(byte & 0x0F) as usize] * sc;
+            orow[col + 1] = E2M1_LUT[((byte >> 4) & 0x0F) as usize] * sc;
         }
     }
 }
@@ -436,33 +447,30 @@ pub fn matmul_f32(y: &mut [f32], x: &[f32], w: &[f32], in_dim: usize, rows: usiz
     }
 }
 
-/// 1-bit packed matvec: multiplies directly from 1-bit packed weights without widening.
-pub fn matmul_1bit(
+/// 4-bit OCP MXFP4 packed matvec: multiplies directly from packed 4-bit nibbles without widening.
+pub fn matmul_mxfp4(
     y: &mut [f32],
     x: &[f32],
     packed: &[u8],
-    scales: &[f32],
+    scales: &[u8],
     in_dim: usize,
     rows: usize,
     group: usize,
 ) {
-    assert!(in_dim % 8 == 0, "in_dim must be a multiple of 8");
-    let pcols = in_dim / 8;
+    assert!(in_dim % 2 == 0, "in_dim must be even");
+    let pcols = in_dim / 2;
     let ngrp = (in_dim + group - 1) / group;
     for r in 0..rows {
         let pr = &packed[r * pcols..(r + 1) * pcols];
         let sr = &scales[r * ngrp..(r + 1) * ngrp];
         let mut acc = 0.0f64;
         for b in 0..pcols {
+            let col = b * 2;
+            let sc = e8m0_scale(sr[col / group]);
             let byte = pr[b];
-            let base = b * 8;
-            let sc = sr[base / group] as f64;
-            let mut sub = 0.0f64;
-            for bit in 0..8 {
-                let xv = x[base + bit] as f64;
-                sub += if (byte >> bit) & 1 == 1 { xv } else { -xv };
-            }
-            acc += sub * sc;
+            let w0 = (E2M1_LUT[(byte & 0x0F) as usize] * sc) as f64;
+            let w1 = (E2M1_LUT[((byte >> 4) & 0x0F) as usize] * sc) as f64;
+            acc += w0 * (x[col] as f64) + w1 * (x[col + 1] as f64);
         }
         y[r] = acc as f32;
     }
@@ -477,46 +485,50 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Deterministic synthetic 1-bit shared-bank MoE weight provider.
-pub struct SynthBank1Bit {
+/// Deterministic synthetic 4-bit MXFP4 shared-bank MoE weight provider.
+pub struct SynthBankMxfp4 {
     pub n_tiles: usize,
     pub latent: usize,
     pub moe_inter: usize,
     pub p1_pool: Vec<u8>,
-    pub s1_pool: Vec<f32>,
+    pub s1_pool: Vec<u8>,
     pub p3_pool: Vec<u8>,
-    pub s3_pool: Vec<f32>,
+    pub s3_pool: Vec<u8>,
     pub p2_pool: Vec<u8>,
-    pub s2_pool: Vec<f32>,
+    pub s2_pool: Vec<u8>,
     pub total_bytes: usize,
 }
 
-impl SynthBank1Bit {
+impl SynthBankMxfp4 {
     pub fn new(latent: usize, moe_inter: usize, n_tiles: usize, seed: u64) -> Self {
-        assert!(latent % 8 == 0 && moe_inter % 8 == 0 && n_tiles > 0);
-        let p1_tile = moe_inter * (latent / 8);
-        let s1_tile = moe_inter * ((latent + K5T_BIT1_GROUP - 1) / K5T_BIT1_GROUP);
-        let p2_tile = latent * (moe_inter / 8);
-        let s2_tile = latent * ((moe_inter + K5T_BIT1_GROUP - 1) / K5T_BIT1_GROUP);
+        assert!(latent % 2 == 0 && moe_inter % 2 == 0 && n_tiles > 0);
+        let p1_tile = moe_inter * (latent / 2);
+        let s1_tile = moe_inter * ((latent + K5T_MXFP4_GROUP - 1) / K5T_MXFP4_GROUP);
+        let p2_tile = latent * (moe_inter / 2);
+        let s2_tile = latent * ((moe_inter + K5T_MXFP4_GROUP - 1) / K5T_MXFP4_GROUP);
 
         let mut p1_pool = vec![0u8; n_tiles * p1_tile];
-        let mut s1_pool = vec![0.0f32; n_tiles * s1_tile];
+        let mut s1_pool = vec![0u8; n_tiles * s1_tile];
         let mut p3_pool = vec![0u8; n_tiles * p1_tile];
-        let mut s3_pool = vec![0.0f32; n_tiles * s1_tile];
+        let mut s3_pool = vec![0u8; n_tiles * s1_tile];
         let mut p2_pool = vec![0u8; n_tiles * p2_tile];
-        let mut s2_pool = vec![0.0f32; n_tiles * s2_tile];
+        let mut s2_pool = vec![0u8; n_tiles * s2_tile];
 
-        let mut rng = if seed == 0 { 0x5EED_5000_0001 } else { seed };
+        let mut rng = if seed == 0 { 0x5EED_5000_0004 } else { seed };
         for b in p1_pool.iter_mut().chain(p3_pool.iter_mut()).chain(p2_pool.iter_mut()) {
             *b = (splitmix64(&mut rng) & 0xFF) as u8;
         }
+        // Valid small E8M0 exponents (2^-9 .. 2^-6) to keep activations finite
         for s in s1_pool.iter_mut().chain(s3_pool.iter_mut()).chain(s2_pool.iter_mut()) {
-            let r = (splitmix64(&mut rng) & 0xFF) as f32 / 255.0;
-            *s = 0.005 + 0.015 * r;
+            *s = (118 + (splitmix64(&mut rng) & 3)) as u8;
         }
 
-        let total_bytes = (p1_pool.len() + p3_pool.len() + p2_pool.len())
-            + (s1_pool.len() + s3_pool.len() + s2_pool.len()) * 4;
+        let total_bytes = p1_pool.len()
+            + s1_pool.len()
+            + p3_pool.len()
+            + s3_pool.len()
+            + p2_pool.len()
+            + s2_pool.len();
 
         Self {
             n_tiles,
@@ -553,51 +565,51 @@ impl SynthBank1Bit {
         b2: f32,
     ) {
         let tid = self.map_tile(layer, expert_id);
-        let p1_tile = self.moe_inter * (self.latent / 8);
-        let s1_tile = self.moe_inter * ((self.latent + K5T_BIT1_GROUP - 1) / K5T_BIT1_GROUP);
-        let p2_tile = self.latent * (self.moe_inter / 8);
-        let s2_tile = self.latent * ((self.moe_inter + K5T_BIT1_GROUP - 1) / K5T_BIT1_GROUP);
+        let p1_tile = self.moe_inter * (self.latent / 2);
+        let s1_tile = self.moe_inter * ((self.latent + K5T_MXFP4_GROUP - 1) / K5T_MXFP4_GROUP);
+        let p2_tile = self.latent * (self.moe_inter / 2);
+        let s2_tile = self.latent * ((self.moe_inter + K5T_MXFP4_GROUP - 1) / K5T_MXFP4_GROUP);
 
         let (gate_buf, up_buf) = buf_gate_up.split_at_mut(self.moe_inter);
-        matmul_1bit(
+        matmul_mxfp4(
             gate_buf,
             x_latent,
             &self.p1_pool[tid * p1_tile..(tid + 1) * p1_tile],
             &self.s1_pool[tid * s1_tile..(tid + 1) * s1_tile],
             self.latent,
             self.moe_inter,
-            K5T_BIT1_GROUP,
+            K5T_MXFP4_GROUP,
         );
-        matmul_1bit(
+        matmul_mxfp4(
             up_buf,
             x_latent,
             &self.p3_pool[tid * p1_tile..(tid + 1) * p1_tile],
             &self.s3_pool[tid * s1_tile..(tid + 1) * s1_tile],
             self.latent,
             self.moe_inter,
-            K5T_BIT1_GROUP,
+            K5T_MXFP4_GROUP,
         );
         situ_glu(buf_act, buf_gate_up, self.moe_inter, b1, b2);
-        matmul_1bit(
+        matmul_mxfp4(
             y_latent,
             buf_act,
             &self.p2_pool[tid * p2_tile..(tid + 1) * p2_tile],
             &self.s2_pool[tid * s2_tile..(tid + 1) * s2_tile],
             self.moe_inter,
             self.latent,
-            K5T_BIT1_GROUP,
+            K5T_MXFP4_GROUP,
         );
     }
 }
 
 pub fn run_bench(cfg: &K5tCfg, n_tiles: usize, n_experts: usize) {
-    let bank = SynthBank1Bit::new(cfg.latent, cfg.moe_inter, n_tiles, 42);
+    let bank = SynthBankMxfp4::new(cfg.latent, cfg.moe_inter, n_tiles, 42);
     println!(
-        "\nRunning 5T-dimension 1-bit MoE benchmark (latent={}, inter={}, tiles={}, routed={})...",
+        "\nRunning 5T-dimension 4-bit MXFP4 MoE benchmark (latent={}, inter={}, tiles={}, routed={})...",
         cfg.latent, cfg.moe_inter, n_tiles, n_experts
     );
     println!(
-        "Synthetic 1-bit bank allocated: {:.2} MB ({} physical tiles -> virtual 97,280 experts)",
+        "Synthetic 4-bit bank allocated: {:.2} MB ({} physical tiles -> virtual 97,280 experts)",
         bank.total_bytes as f64 / (1024.0 * 1024.0),
         n_tiles
     );
@@ -632,7 +644,7 @@ pub fn run_bench(cfg: &K5tCfg, n_tiles: usize, n_experts: usize) {
     let bytes_per_expert = bank.total_bytes as f64 / n_tiles as f64;
     let gb_processed = (bytes_per_expert * n_experts as f64) / 1e9;
     println!(
-        "Executed {} x 50.3M-param 1-bit experts in {:.3} s ({:.2} ms/expert, {:.2} GB/s eff.)",
+        "Executed {} x 50.3M-param 4-bit MXFP4 experts in {:.3} s ({:.2} ms/expert, {:.2} GB/s eff.)",
         n_experts,
         dt,
         (dt * 1000.0) / n_experts as f64,
@@ -654,22 +666,22 @@ mod tests {
     }
 
     #[test]
-    fn test_1bit_matmul_exactness() {
+    fn test_mxfp4_matmul_exactness() {
         let rows = 16;
         let in_dim = 64;
-        let pcols = in_dim / 8;
-        let ngrp = in_dim / K5T_BIT1_GROUP;
+        let pcols = in_dim / 2;
+        let ngrp = in_dim / K5T_MXFP4_GROUP;
         let packed: Vec<u8> = (0..rows * pcols).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
-        let scales: Vec<f32> = (0..rows * ngrp).map(|i| 0.01 + 0.005 * (i % 5) as f32).collect();
+        let scales: Vec<u8> = (0..rows * ngrp).map(|i| (124 + (i % 7)) as u8).collect();
         let x: Vec<f32> = (0..in_dim).map(|i| (i as f32 * 0.3).cos()).collect();
 
         let mut deq = vec![0.0f32; rows * in_dim];
         let mut y_ref = vec![0.0f32; rows];
         let mut y_q = vec![0.0f32; rows];
 
-        dequant_1bit(&mut deq, &packed, &scales, rows, in_dim, K5T_BIT1_GROUP);
+        dequant_mxfp4(&mut deq, &packed, &scales, rows, in_dim, K5T_MXFP4_GROUP);
         matmul_f32(&mut y_ref, &x, &deq, in_dim, rows);
-        matmul_1bit(&mut y_q, &x, &packed, &scales, in_dim, rows, K5T_BIT1_GROUP);
+        matmul_mxfp4(&mut y_q, &x, &packed, &scales, in_dim, rows, K5T_MXFP4_GROUP);
 
         for r in 0..rows {
             assert!((y_ref[r] - y_q[r]).abs() < 1e-6);
@@ -717,9 +729,9 @@ mod tests {
     }
 
     #[test]
-    fn test_synth_1bit_moe_forward() {
+    fn test_synth_mxfp4_moe_forward() {
         let c = K5tCfg::tiny_test();
-        let bank = SynthBank1Bit::new(c.latent, c.moe_inter, 4, 12345);
+        let bank = SynthBankMxfp4::new(c.latent, c.moe_inter, 4, 12345);
         let x: Vec<f32> = (0..c.latent).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
         let mut y1 = vec![0.0f32; c.latent];
         let mut y2 = vec![0.0f32; c.latent];

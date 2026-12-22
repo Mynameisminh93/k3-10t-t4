@@ -4,9 +4,9 @@ use std::env;
 fn print_help(prog: &str) {
     println!(
         "Usage: {} [options]\n\
-         \x20 --ledger       Print exact 5T parameter & 1-bit / 25 GB ledger\n\
-         \x20 --bench        Run synthetic 1-bit 5T MoE benchmark\n\
-         \x20 --tiles N      Number of physical 1-bit expert tiles in RAM (default: 4)\n\
+         \x20 --ledger       Print exact 5T parameter & 4-bit MXFP4 / 25 GB ledger\n\
+         \x20 --bench        Run synthetic 4-bit MXFP4 5T MoE benchmark\n\
+         \x20 --tiles N      Number of physical 4-bit expert tiles in RAM (default: 4)\n\
          \x20 --experts N    Number of routed expert executions (default: 8)\n\
          \x20 --help         Show this help",
         prog
