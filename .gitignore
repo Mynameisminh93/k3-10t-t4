@@ -1,5 +1,3 @@
-engine/bin/
-engine/build/
-*.o
+target/
 *.gguf
 .DS_Store

@@ -1,38 +1,29 @@
-# k3-10t-t4 — Kimi-K3-Style 10T Prototype, Dual-T4 CUDA Backend & Kaggle 30+ tok/s MoE Suite
+# k5t — 5-Trillion-Parameter 1-Bit Mixture-of-Experts Engine in Rust
 
-This workspace bundles three complementary components inspired by [`FareedKhan-dev/kimi-k3-in-c`](https://github.com/FareedKhan-dev/kimi-k3-in-c):
+A pure-Rust (`std`-only, zero external dependencies) **5.0-trillion-parameter Mixture-of-Experts (MoE)** inference prototype using **1-bit packed quantization** (`+1`/`-1` bit-packed weights with per-group `f32` scales), **Kimi Delta Attention (KDA)**, **Gated NoPE MLA**, and **SiTU-GLU**.
 
-1. **Kaggle 2× NVIDIA T4 (≤ 50 GB, 30+ tok/s) Real MoE Setup (`kaggle/`)**
-   - Ready-to-run Kaggle notebook (`kaggle/kaggle_2x_t4_moe_30tps.ipynb`) and script (`kaggle/run_t4_moe.sh`) targeting **2× T4 (32 GB VRAM, `sm_75`)**.
-   - Runs real open-weight uncensored/abliterated sparse MoE models (`Qwen3-30B-A3B` Q4_K_M ~18.6 GB at ~55–80 tok/s, or `Dolphin-Mixtral-8x7B` Q4_K_M ~26.4 GB at ~30–40 tok/s) entirely within 32 GB VRAM and ≤ 50 GB disk.
-2. **10-Trillion-Parameter C99 + CUDA Prototype Engine (`engine/`)**
-   - Portable C99 + OpenMP + dual-T4 CUDA (`sm_75`) engine (`bin/k10t`) implementing Kimi K3's exact architecture scaled to **10.02T parameters** (128 layers = 96 KDA + 32 Gated NoPE MLA, 1,236 routed experts top-16 + 2 shared, OCP MXFP4 packed experts, SiTU-GLU, Block AttnRes).
-   - Preserves and unit-tests all three `kimi-k3-in-c` invariants:
-     1. `A_log` indexed per head, not per channel.
-     2. Gated NoPE MLA softmax scaled by `(qk_nope + qk_rope)^-0.5`.
-     3. MoE routing bias steers selection only; combining weights use unbiased sigmoid scores.
-   - Uses a deterministic synthetic shared-bank MXFP4 provider (`K10tSynthBank`) so the 10T topology can be benchmarked inside any RAM/VRAM budget.
-3. **Dual-T4 CUDA Extension for `kimi-k3-in-c` (`../kimi-k3-in-c/src/cuda/`)**
-   - Adds `k3_cuda.h`, `k3_cuda.cu` (`sm_75` warp-reduced FP64-accumulating MXFP4/BF16/FP32 matvecs across 2× T4), `k3_cuda_stub.c`, `make cuda`, and `docs/T4_BACKEND.md`.
+Also includes `kaggle/` for running real open-weight uncensored sparse MoE models (`≤ 25 GB` disk, `30+ tok/s`) on **Kaggle 2× NVIDIA T4**.
 
-## Why real 10T weights cannot be compressed into 50 GB
+## Why 5T independent weights cannot fit in 25 GB
 
-| Representation | Size for 10T params | Bits / param | Notes |
+| Representation | Size for 5.0T params | Bits / param | Notes |
 |---|---:|---:|---|
-| BF16 | ~20.0 TB | 16.00 | Uncompressed training/trunk precision |
-| OCP MXFP4 | ~5.4 TB | 4.25 | Format used by Kimi K3 routed experts |
-| 1.58-bit ternary | ~2.0 TB | 1.58 | Extreme sub-2-bit quantization |
-| **50 GB budget** | **50 GB** | **0.04** | Impossible for 10T independent learned weights; requires synthetic/shared-bank weights or a ≤ 100B-param real model |
+| BF16 | ~10.0 TB | 16.00 | Uncompressed weights |
+| 1-bit (grp-64 `f32` scale) | ~938 GB | 1.50 | 1 bit/weight + 1 `f32` scale per 64 weights |
+| 1-bit (pure) | ~625 GB | 1.00 | Information-theoretic minimum for 1-bit weights |
+| **25 GB budget** | **25 GB** | **0.04** | Impossible for 5T independent learned weights; `k5t` uses a deterministic synthetic 1-bit shared bank (`SynthBank1Bit`) to run the 5T topology inside ≤ 25 GB |
 
-## Quick Start (CPU or Kaggle 2× T4)
+## Quick Start
 
 ```bash
-# Build & test the 10T prototype on CPU
-cd engine
-make && make test
-./bin/k10t --ledger --bench
-
-# On Kaggle 2x T4 (sm_75):
-make cuda CUDA_ARCH=sm_75
-./bin/k10t --cuda --ledger --bench --tiles 8 --experts 32
+cargo test
+cargo run --release -- --ledger --bench --tiles 4 --experts 8
 ```
+
+## Verification (`cargo test`)
+- `test_5t_ledger`: verifies the 5.006T parameter count and 25 GB compression ratio (`0.0400 bits/param`).
+- `test_1bit_matmul_exactness`: verifies `matmul_1bit` matches FP32 dequantization within `< 1e-6`.
+- `test_invariant1_kda_decay_per_head`: verifies `A_log` is indexed per head.
+- `test_invariant2_mla_full_head_scale`: verifies NoPE MLA softmax is scaled by `(qk_nope + qk_rope)^-0.5`.
+- `test_invariant3_router_unbiased_weights`: verifies MoE router bias steers selection only, while combining weights use unbiased sigmoid scores.
+- `test_synth_1bit_moe_forward`: verifies deterministic, finite 1-bit MoE forward pass.

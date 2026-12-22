@@ -1,0 +1,11 @@
+[package]
+name = "k5t"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "5-Trillion-Parameter Mixture-of-Experts inference prototype in pure Rust with 1-bit packed quantization"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
